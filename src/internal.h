@@ -1059,11 +1059,25 @@ _dispatch_ktrace_impl(uint32_t code, uint64_t a, uint64_t b,
 #define _dispatch_set_crash_log_message(msg) \
 		_dispatch_set_crash_log_message_dynamic((msg))
 #define _dispatch_set_crash_log_message_dynamic(msg) _RPTF0(_CRT_ASSERT, (msg))
-#else  // _WIN32
+#elif defined(__APPLE__)
+// Every use of these macros is followed by _dispatch_hardware_crash(). No crash log exists here, so the message would
+// be lost: libsystem_kernel prints it with the caller's call chain when DARLING_ABORT_TRACE=1 and does nothing
+// otherwise. Referenced weakly so that this library loads next to a libsystem_kernel that predates it.
+extern void darling_abort_trace(const char *what, const char *detail) __attribute__((weak_import));
+#define _dispatch_darling_abort_trace(msg) do { \
+		if (darling_abort_trace) darling_abort_trace("libdispatch crash", (msg)); \
+	} while (0)
+#define _dispatch_set_crash_log_cause_and_message(ac, msg) do { \
+		(void)(ac); \
+		_dispatch_darling_abort_trace((msg)); \
+	} while (0)
+#define _dispatch_set_crash_log_message(msg) _dispatch_darling_abort_trace((msg))
+#define _dispatch_set_crash_log_message_dynamic(msg) _dispatch_darling_abort_trace((msg))
+#else  // _WIN32, __APPLE__
 #define _dispatch_set_crash_log_cause_and_message(ac, msg) ((void)(ac))
 #define _dispatch_set_crash_log_message(msg)
 #define _dispatch_set_crash_log_message_dynamic(msg)
-#endif // _WIN32
+#endif // _WIN32, __APPLE__
 
 #if HAVE_MACH
 // MIG_REPLY_MISMATCH means either:
