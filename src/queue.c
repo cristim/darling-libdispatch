@@ -7232,6 +7232,11 @@ _dispatch_runloop_queue_handle_dispose(dispatch_lane_t dq)
 #endif
 }
 
+// local diagnostic (DARLING_MAINQ_TRACE), defined with the other trace state below
+static int _dispatch_mainq_trace_state;
+static volatile uint64_t _dispatch_mainq_poke_ok, _dispatch_mainq_poke_timeout, _dispatch_mainq_poke_other;
+static volatile int _dispatch_mainq_poke_last_kr;
+
 static inline void
 _dispatch_runloop_queue_class_poke(dispatch_lane_t dq)
 {
@@ -7244,6 +7249,12 @@ _dispatch_runloop_queue_class_poke(dispatch_lane_t dq)
 #if HAVE_MACH
 	mach_port_t mp = handle;
 	kern_return_t kr = _dispatch_send_wakeup_runloop_thread(mp, 0);
+	if (unlikely(_dispatch_mainq_trace_state == 2) && dx_type(dq) == DISPATCH_QUEUE_MAIN_TYPE) {
+		_dispatch_mainq_poke_last_kr = kr;
+		if (kr == KERN_SUCCESS) _dispatch_mainq_poke_ok++;
+		else if (kr == MACH_SEND_TIMED_OUT) _dispatch_mainq_poke_timeout++;
+		else _dispatch_mainq_poke_other++;
+	}
 	switch (kr) {
 	case MACH_SEND_TIMEOUT:
 	case MACH_SEND_TIMED_OUT:
@@ -7383,6 +7394,116 @@ _dispatch_main_queue_update_priority_from_thread(void)
 	}
 }
 
+
+#pragma mark -
+#pragma mark main queue trace (local diagnostic, DARLING_MAINQ_TRACE=1)
+
+#include <dlfcn.h>
+
+static int _dispatch_mainq_trace_state; // 0 unknown, 1 off, 2 on
+static volatile uint64_t _dispatch_mainq_cur_start; // ns, 0 when no item is running
+static void *volatile _dispatch_mainq_cur_func;
+static void *volatile _dispatch_mainq_cur_ctxt;
+static uint64_t _dispatch_mainq_last_push_log;
+static volatile uint64_t _dispatch_mainq_last_callback; // ns of the last callback_4CF entry
+static volatile uint64_t _dispatch_mainq_callbacks, _dispatch_mainq_drains;
+static volatile uint64_t _dispatch_mainq_poke_ok, _dispatch_mainq_poke_timeout, _dispatch_mainq_poke_other;
+static volatile int _dispatch_mainq_poke_last_kr;
+
+static bool
+_dispatch_mainq_trace_on(void)
+{
+	if (unlikely(_dispatch_mainq_trace_state == 0)) {
+		const char *e = getenv("DARLING_MAINQ_TRACE");
+		_dispatch_mainq_trace_state = (e && *e == '1') ? 2 : 1;
+	}
+	return _dispatch_mainq_trace_state == 2;
+}
+
+static void
+_dispatch_mainq_describe(char *buf, size_t n, void *func, void *ctxt)
+{
+	void *invoke = func;
+	if (func == (void *)_dispatch_call_block_and_release && ctxt) {
+		invoke = *(void **)((char *)ctxt + 16); // Block_layout.invoke
+	}
+	Dl_info di;
+	if (invoke && dladdr(invoke, &di)) {
+		snprintf(buf, n, "invoke=%p image=%s sym=%s+%lu", invoke,
+				di.dli_fname ? di.dli_fname : "?",
+				di.dli_sname ? di.dli_sname : "?",
+				di.dli_saddr ? (unsigned long)((char *)invoke - (char *)di.dli_saddr) : 0UL);
+	} else {
+		snprintf(buf, n, "invoke=%p (no image)", invoke);
+	}
+}
+
+static void
+_dispatch_mainq_trace_item_begin(struct dispatch_object_s *dc)
+{
+	void *func = NULL, *ctxt = NULL;
+	if (!_dispatch_object_has_vtable(dc)) {
+		func = (void *)((dispatch_continuation_t)dc)->dc_func;
+		ctxt = ((dispatch_continuation_t)dc)->dc_ctxt;
+	}
+	_dispatch_mainq_cur_func = func;
+	_dispatch_mainq_cur_ctxt = ctxt;
+	_dispatch_mainq_cur_start = _dispatch_time_mach2nano(_dispatch_uptime());
+}
+
+static void
+_dispatch_mainq_trace_item_end(void)
+{
+	uint64_t start = _dispatch_mainq_cur_start;
+	uint64_t dur = _dispatch_time_mach2nano(_dispatch_uptime()) - start;
+	if (dur >= 1000000000ull) {
+		char d[512];
+		_dispatch_mainq_describe(d, sizeof(d), _dispatch_mainq_cur_func,
+				_dispatch_mainq_cur_ctxt);
+		dprintf(2, "DARLING-MAINQ item ran %llu ms %s\n",
+				(unsigned long long)(dur / 1000000ull), d);
+	}
+	_dispatch_mainq_cur_start = 0;
+}
+
+// Called for every push: logs (at most once per second) a push that arrives
+// while one main queue item has been running for more than two seconds.
+static void
+_dispatch_mainq_trace_push(void)
+{
+	uint64_t start = _dispatch_mainq_cur_start;
+	uint64_t now = _dispatch_time_mach2nano(_dispatch_uptime());
+	if (!start) {
+		uint64_t lc = _dispatch_mainq_last_callback;
+		if (lc && now - lc > 3000000000ull &&
+				now - _dispatch_mainq_last_push_log >= 1000000000ull) {
+			_dispatch_mainq_last_push_log = now;
+			dprintf(2, "DARLING-MAINQ push, no item running, last callback_4CF %llu ms ago; callbacks=%llu drains=%llu pokes ok=%llu timedout=%llu other=%llu lastkr=%d\n",
+					(unsigned long long)((now - lc) / 1000000ull),
+					(unsigned long long)_dispatch_mainq_callbacks, (unsigned long long)_dispatch_mainq_drains,
+					(unsigned long long)_dispatch_mainq_poke_ok, (unsigned long long)_dispatch_mainq_poke_timeout,
+					(unsigned long long)_dispatch_mainq_poke_other, _dispatch_mainq_poke_last_kr);
+		}
+		return;
+	}
+	if (now - start < 2000000000ull) return;
+	if (now - _dispatch_mainq_last_push_log < 1000000000ull) return;
+	_dispatch_mainq_last_push_log = now;
+	char d[512];
+	_dispatch_mainq_describe(d, sizeof(d), _dispatch_mainq_cur_func,
+			_dispatch_mainq_cur_ctxt);
+	dprintf(2, "DARLING-MAINQ push waits: item running for %llu ms %s\n",
+			(unsigned long long)((now - start) / 1000000ull), d);
+}
+
+static void
+_dispatch_mainq_trace_reentry(void)
+{
+	dprintf(2, "DARLING-MAINQ callback_4CF entered while a drain is running (item running for %llu ms)\n",
+			_dispatch_mainq_cur_start ?
+			(unsigned long long)((_dispatch_time_mach2nano(_dispatch_uptime()) - _dispatch_mainq_cur_start) / 1000000ull) : 0ull);
+}
+
 static void
 _dispatch_main_queue_drain(dispatch_queue_main_t dq)
 {
@@ -7426,10 +7547,14 @@ _dispatch_main_queue_drain(dispatch_queue_main_t dq)
 	dispatch_invoke_context_s dic = { };
 	struct dispatch_object_s *dc, *next_dc, *tail;
 	dc = os_mpsc_capture_snapshot(os_mpsc(dq, dq_items), &tail);
+	bool mq_trace = _dispatch_mainq_trace_on();
+	if (unlikely(mq_trace)) _dispatch_mainq_drains++;
 	do {
 		next_dc = os_mpsc_pop_snapshot_head(dc, tail, do_next);
+		if (unlikely(mq_trace)) _dispatch_mainq_trace_item_begin(dc);
 		_dispatch_continuation_pop_inline(dc, &dic,
 				DISPATCH_INVOKE_THREAD_BOUND, dq);
+		if (unlikely(mq_trace)) _dispatch_mainq_trace_item_end();
 	} while ((dc = next_dc));
 
 	dx_wakeup(dq->_as_dq, 0, 0);
@@ -7584,7 +7709,12 @@ _dispatch_main_queue_callback_4CF(
 	// the main queue cannot be suspended and no-one looks at this bit
 	// so abuse it to avoid dirtying more memory
 
+	if (unlikely(_dispatch_mainq_trace_on())) {
+		_dispatch_mainq_callbacks++;
+		_dispatch_mainq_last_callback = _dispatch_time_mach2nano(_dispatch_uptime());
+	}
 	if (_dispatch_main_q.dq_side_suspend_cnt) {
+		if (unlikely(_dispatch_mainq_trace_on())) _dispatch_mainq_trace_reentry();
 		return;
 	}
 	_dispatch_main_q.dq_side_suspend_cnt = true;
@@ -7601,6 +7731,7 @@ _dispatch_main_queue_push(dispatch_queue_main_t dq, dispatch_object_t dou,
 {
 	// Same as _dispatch_lane_push() but without the refcounting due to being
 	// a global object
+	if (unlikely(_dispatch_mainq_trace_state == 2)) _dispatch_mainq_trace_push();
 	if (_dispatch_queue_push_item(dq, dou)) {
 		return dx_wakeup(dq, qos, DISPATCH_WAKEUP_MAKE_DIRTY);
 	}
