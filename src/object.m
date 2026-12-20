@@ -54,9 +54,22 @@ static inline id
 _os_objc_alloc(Class cls, size_t size)
 {
 	id obj;
+	const size_t orig_size = size;
 	size -= sizeof(((struct _os_object_s *)NULL)->os_obj_isa);
 	while (unlikely(!(obj = class_createInstance(cls, size)))) {
 		_dispatch_temporary_resource_shortage();
+	}
+	// Classes that live in the dyld shared cache get 1-based counts instead of
+	// the zeroed 0-based ones every other class starts with.
+	if (orig_size >= sizeof(struct _os_object_s)) {
+		size_t cache_len = 0;
+		const void *cache_base = _dyld_get_shared_cache_range(&cache_len);
+		if (cache_base && (uintptr_t)cls >= (uintptr_t)cache_base &&
+				(uintptr_t)cls - (uintptr_t)cache_base < cache_len) {
+			struct _os_object_s *os_obj = (struct _os_object_s *)obj;
+			os_obj->os_obj_ref_cnt = 1;
+			os_obj->os_obj_xref_cnt = 1;
+		}
 	}
 	return obj;
 }
